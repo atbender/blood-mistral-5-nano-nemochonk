@@ -97,7 +97,7 @@ python3 tests/compare.py evidence/release/panel-stock.jsonl evidence/release/pan
 python3 tests/compare.py evidence/release/holdout-stock.jsonl evidence/release/experimental.jsonl
 ```
 
-To collect a new comparison, use the build instructions in [README.md](README.md). These commands assume the existing Spark layout, the stock `mia-nano` user service, its socket in the user runtime directory, and its local health endpoint on port 18937. The first two tests occupy the existing server. Only run them during an idle period.
+To collect a new comparison, use the build instructions in [README.md](README.md). These commands assume the existing Spark layout, the stock `mia-nano` user service, its socket in the user runtime directory, and a local HTTP health endpoint. The first two tests occupy the existing server. Only run them during an idle period.
 
 ```sh
 make paired
@@ -112,6 +112,7 @@ out=$(mktemp -d "$PWD/results/repeat-XXXXXXXX")
 ```sh
 systemd-run --user --collect --wait --working-directory="$PWD" \
     --setenv=ALLOW_IDLE_SWAP=yes --setenv=SUITE=holdout --setenv=HEALTH_URL="$HEALTH_URL" \
+    --setenv=MIA="$MIA" --setenv=MODEL="$MODEL" \
     --property=TimeoutStopSec=30min \
     /bin/bash "$PWD/integration/window.sh" "$out/flow"
 curl -fsS "$HEALTH_URL"

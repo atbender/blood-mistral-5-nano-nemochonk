@@ -6,7 +6,7 @@ A [blood-kernels](https://github.com/atbender/blood-kernels) recipe for [Mia’s
 
 ## NemoChonk 95B on one DGX Spark
 
-We reimplemented selected CUDA kernels from [MiaAI-Lab’s NemoChonk engine](https://github.com/MiaAI-Lab/NemoChonk-Nano-Mistral-5-Nano-DGX-RTX-Spark) in Blood. At eight concurrent requests, aggregate throughput went from **220.76 to 253.23 tokens/s**. The hybrid won all eight pairs at that concurrency.
+At eight concurrent requests, aggregate throughput went from **220.76 to 253.23 tokens/s**. The hybrid won all eight pairs at that concurrency.
 
 | Concurrent requests | Mia stock, tok/s | Mia + Blood, tok/s | Median paired change | Wins |
 |---:|---:|---:|---:|---:|
@@ -28,7 +28,10 @@ Use Linux ARM64 and a GB10 with the NVIDIA driver and the `libcuda` linker libra
 ```sh
 bash integration/toolchain.sh --local-clang
 make smoke
+make verify-ptx
 ```
+
+`make verify-ptx` compares the generated PTX against the digest from the full-model benchmark. The host library and executable were repackaged after measurement.
 
 The optional installer checks the pinned Blood release digest and extracts the distribution into `.local/toolchain`. Its `--local-clang` flag downloads Ubuntu packages into `.local/clang` and unpacks them locally. No system package installation or service change is involved. Skip it when the compiler and C linker are already available. Run `make check` for the Blood tests and lint without launching GPU work.
 
@@ -67,7 +70,7 @@ git -C "$MIA" checkout --detach dc9bb1f8208bc5c551d983d369578bd1d08f376c
 make -C "$MIA" -j8 TARGET=spark
 ```
 
- The build uses the existing object files and matching development tools, including NVCC, cuobjdump, GNU binutils and g++. The Python validation environment needs NumPy. Full-model tests also use Mistral AI's Tekken tokenizer through mistral-common.
+The build uses the existing object files and matching development tools, including NVCC, cuobjdump, GNU binutils and g++. The Python validation environment needs NumPy. Full-model tests also use Mistral AI's Tekken tokenizer through mistral-common.
 
 ```sh
 export MIA="$HOME/recipes/mia-nano"
@@ -76,6 +79,8 @@ export CUDA_HOME=/usr/local/cuda
 make paired
 build/flow-engine --help
 ```
+
+The standalone example and integration build do not require model weights. For full inference, supply the official checkpoint and generate the PCA sidecar following [Mia’s instructions](https://github.com/MiaAI-Lab/NemoChonk-Nano-Mistral-5-Nano-DGX-RTX-Spark).
 
 The [build script](integration/build.sh) changes the unresolved launch names in a copy of the engine object. A [host adapter](integration/adapter.cpp) checks the shapes and passes existing tensors and streams to the Blood shared library. Some internal launches are private to one CUDA translation unit, so [the integration generator](integration/moe_build.py) adds two guarded calls in a private copy under `build/`. It leaves Mia's source, binaries, configuration and model files in place.
 

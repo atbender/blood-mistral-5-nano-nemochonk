@@ -46,12 +46,17 @@ priv fn latent(h: [u64], p: [u64], rows: u32, stream: u64) needs { cuda.Driver }
     cuda.dispatch(h[16], rows, 192, round, stream)?
 }
 
+priv fn valid_experts(h: [u64], p: [u64], rows: u32) -> bool {
+    if h.len() < 17 || p.len() != 17 || rows < 2 || rows > 32 { return false }
+    for i in 0..17 {
+        if i != 9 && p[i] == 0 { return false }
+    }
+    h[12] != 0 && h[13] != 0 && h[15] != 0 && h[16] != 0
+}
+
 @export("bf_moe")
 pub fn bf_moe(h: [u64], p: [u64], rows: u32, stream: u64) -> i32 {
-    if h.len() < 17 || p.len() != 17 || rows < 2 || rows > 32 { return -1 }
-    for i in 0..17 {
-        if i != 9 && p[i] == 0 { return -1 }
-    }
+    if !valid_experts(h, p, rows) { return -1 }
     provide { cuda.Driver } {
         latent(h, p, rows, stream) catch { cuda.Error { code, .. } => return code }
     }
@@ -60,5 +65,14 @@ pub fn bf_moe(h: [u64], p: [u64], rows: u32, stream: u64) -> i32 {
 
 test "expert path refuses incomplete bindings before CUDA submission" {
     let none: Vec<u64> = []
-    assert bf_moe(none, none, 3, 0) == -1
+    assert !valid_experts(none, none, 3)
+    let values: Vec<u64> = []
+    for _ in 0..17 { values.push(1) }
+    values[9] = 0
+    assert valid_experts(values, values, 2)
+    assert valid_experts(values, values, 32)
+    assert !valid_experts(values, values, 1)
+    assert !valid_experts(values, values, 33)
+    values[16] = 0
+    assert !valid_experts(values, values, 2)
 }

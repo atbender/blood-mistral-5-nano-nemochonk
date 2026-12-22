@@ -5,11 +5,11 @@ Package {
     deps: [
         Dep {
             name: "ptx"
-            source: .Git { url: "https://github.com/atbender/blood-kernels.git", rev: "5d06b63ca3d30301f1065b1214afce36383450df", path: "ptx" }
+            source: .Git { url: "https://github.com/atbender/blood-kernels.git", rev: "992f536b8bbd1ca16cb0198c0d98ef45d21affc5", path: "ptx" }
         }
         Dep {
             name: "cuda"
-            source: .Git { url: "https://github.com/atbender/blood-kernels.git", rev: "5d06b63ca3d30301f1065b1214afce36383450df", path: "cuda" }
+            source: .Git { url: "https://github.com/atbender/blood-kernels.git", rev: "992f536b8bbd1ca16cb0198c0d98ef45d21affc5", path: "cuda" }
             allow_ffi: true
         }
     ]
