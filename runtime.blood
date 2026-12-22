@@ -1,0 +1,43 @@
+namespace nemochonk
+
+// The embedding process owns the CUDA context and the handle table.
+// Load and resolve before the first graph capture. Entry 0 keeps the module
+// alive for the entire lifetime of captured graphs.
+priv fn prepare(mut handles: [u64]) needs { cuda.Driver } fails { cuda.Error } {
+    let module = cuda.load(program())?
+    errdefer { let _ = cuda.Driver.unload(module) }
+    handles[0] = module
+    handles[1] = cuda.lookup(module, "bf_route")?
+    handles[2] = cuda.lookup(module, "bf_relu8")?
+    for m in 1..=4 {
+        handles[2 + m] = cuda.lookup(module, "bf_mx_bf16_$m")?
+    }
+    handles[7] = cuda.lookup(module, "bf_rms_768")?
+    handles[8] = cuda.lookup(module, "bf_wide_single_1")?
+    handles[9] = cuda.lookup(module, "bf_wide_single_2")?
+    handles[10] = cuda.lookup(module, "bf_wide_add_1")?
+    handles[11] = cuda.lookup(module, "bf_wide_add_2")?
+    handles[12] = cuda.lookup(module, "bf_dedup")?
+    handles[13] = cuda.lookup(module, "bf_w1")?
+    handles[14] = cuda.lookup(module, "bf_w1_grouped")?
+    handles[15] = cuda.lookup(module, "bf_w2_8")?
+    handles[16] = cuda.lookup(module, "bf_round_latent")?
+}
+
+@export("bf_open")
+pub fn bf_open(mut table: [u64]) -> i32 {
+    if table.len() < 17 { return -1 }
+    provide { cuda.Driver } {
+        prepare(mut table) catch { cuda.Error { code, .. } => return code }
+    }
+    0
+}
+
+@export("bf_launch")
+pub fn bf_launch(kernel: u64, grid: u32, block: u32, args: [u64], stream: u64) -> i32 {
+    if kernel == 0 || grid == 0 || block == 0 || args.len() == 0 || args.len() > 32 { return -1 }
+    provide { cuda.Driver } {
+        cuda.dispatch(kernel, grid, block, args, stream) catch { cuda.Error { code, .. } => return code }
+    }
+    0
+}

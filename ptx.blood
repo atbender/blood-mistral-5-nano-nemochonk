@@ -1,0 +1,122 @@
+namespace nemochonk
+
+// Blood/PTX reimplementation of selected operations in MiaAI-Lab's NemoChonk
+// CUDA engine (Apache-2.0). See CREDITS.md for the corresponding sources.
+
+priv fn header() -> str {
+    ptx.header(.Sm121a)
+}
+
+// Emit one element per lane initially. For the 95B checkpoint the scale is 16.
+priv fn activation() -> str {
+    let s = header()
+    s.push("""
+.visible .entry bf_relu(.param .u64 input, .param .u64 output, .param .u64 count) {
+    .reg .pred %done;
+    .reg .b32 %r<4>;
+    .reg .b64 %d<6>;
+    .reg .b16 %h;
+    .reg .f32 %v;
+    ld.param.u64 %d0, [input];
+    ld.param.u64 %d1, [output];
+    ld.param.u64 %d2, [count];
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    cvt.u64.u32 %d3, %r3;
+    setp.ge.u64 %done, %d3, %d2;
+    @%done bra END;
+    mul.wide.u32 %d4, %r3, 2;
+    add.u64 %d0, %d0, %d4;
+    add.u64 %d1, %d1, %d4;
+    ld.global.b16 %h, [%d0];
+    cvt.f32.bf16 %v, %h;
+    mul.ftz.f32 %v, %v, 0f3d800000;
+    tanh.approx.f32 %v, %v;
+    mul.ftz.f32 %v, %v, 0f41800000;
+    max.ftz.f32 %v, %v, 0f00000000;
+    mul.ftz.f32 %v, %v, %v;
+    cvt.rn.bf16.f32 %h, %v;
+    st.global.b16 [%d1], %h;
+END:
+    ret;
+}
+""")
+    s
+}
+
+test "PTX target matches GB10" {
+    assert activation().contains(".target sm_121a")
+}
+
+// Emit independent vector lanes. The caller verifies alignment and size.
+// A full vector load and store service eight consecutive BF16 elements.
+priv fn packed_relu() -> str {
+    let s = """
+.visible .entry bf_relu8(.param .u64 input, .param .u64 output, .param .u64 count) {
+    .reg .pred %done;
+    .reg .b32 %r<4>, %w<4>;
+    .reg .b64 %d<5>;
+    .reg .b16 %h<8>;
+    .reg .f32 %v<8>;
+    ld.param.u64 %d0, [input];
+    ld.param.u64 %d1, [output];
+    ld.param.u64 %d2, [count];
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    mul.wide.u32 %d3, %r3, 8;
+    setp.ge.u64 %done, %d3, %d2;
+    @%done ret;
+    shl.b64 %d4, %d3, 1;
+    add.u64 %d0, %d0, %d4;
+    add.u64 %d1, %d1, %d4;
+    ld.global.v4.u32 {%w0,%w1,%w2,%w3}, [%d0];
+"""
+    for j in 0..4 {
+        s.push("\n    mov.b32 {%h${2*j},%h${2*j+1}}, %w$j;\n")
+    }
+    for j in 0..8 {
+        s.push("    cvt.f32.bf16 %v$j, %h$j;\n")
+        s.push("    mul.ftz.f32 %v$j, %v$j, 0f3d800000;\n")
+        s.push("    tanh.approx.f32 %v$j, %v$j;\n")
+        s.push("    mul.ftz.f32 %v$j, %v$j, 0f41800000;\n")
+        s.push("    max.ftz.f32 %v$j, %v$j, 0f00000000;\n")
+        s.push("    mul.ftz.f32 %v$j, %v$j, %v$j;\n")
+    }
+    for j in 0..4 {
+        s.push("    cvt.rn.bf16x2.f32 %w$j, %v${2*j+1}, %v${2*j};\n")
+    }
+    s.push("    st.global.v4.u32 [%d1], {%w0,%w1,%w2,%w3};\n    ret;\n}\n")
+    s
+}
+
+priv fn program() -> str {
+    let s = activation()
+    s.push("\n")
+    s.push(packed_relu())
+    s.push(router())
+    s.push(deduplicate())
+    s.push(expert_w1(false))
+    s.push(expert_w1(true))
+    s.push(sparse_w2(8))
+    s.push(round_latent())
+    for reads in 1..=2 {
+        s.push(wide(false, reads))
+        s.push(wide(true, reads))
+    }
+    s.push(rms(768))
+    s.push(rms(3072))
+    for rows in 1..=4 {
+        s.push(gemv(rows, false))
+        s.push(gemv(rows, true))
+    }
+    s
+}
+
+test "vector pairs preserve low and high BF16 lanes" {
+    let s = packed_relu()
+    assert s.contains("cvt.rn.bf16x2.f32 %w3, %v7, %v6;")
+}

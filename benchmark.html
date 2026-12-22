@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mia + Blood and Mia on GB10</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,CanvasText);--dim:var(--muted-foreground,GrayText);
+--stone:var(--chart-2,#808ba4);--fast:var(--chart-1,#cc4e62);--line:var(--border,#80808044)}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:14px/1.4 var(--font-sans,system-ui);font-variant-numeric:tabular-nums}
+main{margin:auto;max-width:800px}
+header,nav,.caption,.legend{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+header{justify-content:space-between}
+nav{gap:3px}
+button{font:inherit;font-size:13px;background:transparent;border:1px solid transparent;border-radius:var(--radius,7px);padding:5px 9px;color:var(--dim);cursor:pointer}
+button[aria-pressed=true]{background:var(--secondary,#80808022);border-color:var(--line);color:var(--ink);font-weight:600}
+button:focus-visible{outline:2px solid var(--ring,currentColor)}
+.legend{font-size:12px;gap:14px}
+.legend span{display:flex;align-items:center;gap:6px}
+i{display:inline-block;width:9px;height:9px;border-radius:2px;background:var(--stone)}
+i.b,.bar.b{background:var(--fast)}
+.caption{font-size:12px;color:var(--dim);justify-content:space-between;margin:14px 0 1px}
+.row{display:grid;grid-template-columns:90px 1fr 85px;align-items:center;gap:12px;border-top:1px solid var(--line);padding:10px 0;min-height:59px}
+.label{font-weight:550;font-size:13px}
+.pair{display:grid;gap:5px}
+.item{display:grid;align-items:center;grid-template-columns:1fr 56px;gap:6px}
+.bar{background:var(--stone);height:9px;border-radius:2px;min-width:1px}
+.value,.delta{font-family:var(--font-mono,ui-monospace,monospace);text-align:right;font-size:12px;line-height:1.25}
+.delta{font-size:14px;font-weight:650}
+small{display:block;font:11px/1.5 var(--font-sans,system-ui);color:var(--dim)}
+p{font-size:12px;line-height:1.5;margin:6px 0;color:var(--dim)}
+@media(max-width:490px){.row{grid-template-columns:66px 1fr 62px;gap:6px}.item{grid-template-columns:1fr 48px}.value{font-size:11px}.label{font-size:12px}.delta{font-size:13px}button{padding:4px 6px;font-size:12px}.legend{font-size:11px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<nav aria-label="Metric"><button data-mode="0">First token</button><button data-mode="1">Throughput</button><button data-mode="2">Decode only</button></nav>
+<div class="legend"><span><i></i>Mia</span><span><i class="b"></i>Mia + Blood</span></div>
+</header>
+<div class="caption"><span id="units"></span><span>Paired change</span></div>
+<div id="rows" aria-live="polite"></div>
+<p id="note"></p>
+</main>
+<script>
+const data=[["brief", 1, 8, [147.09193449925806, 117.49993500052369, 0.798594221931552, 8], [70.14274944778225, 74.33833844421858, 1.033233832030453, 8], [82.31021828241954, 84.71148035296719, 1.0009948643284847, 5]], ["code", 1, 8, [156.25562599961995, 123.185526999805, 0.7935180819062075, 8], [66.00228889326067, 65.88910328310541, 1.0079171055979936, 5], [69.36665140529269, 68.42621069009662, 0.9969087305981617, 3]], ["ctx1024", 1, 8, [406.9616604992916, 360.2999694976461, 0.884928454812901, 8], [26.244705814431768, 28.06369948149979, 1.0697909037174957, 7], [73.9315246362753, 71.49628537866454, 0.9668217410963844, 0]], ["ctx128", 1, 8, [191.22645700008434, 150.9522435007966, 0.7893961364358251, 8], [44.75490331579665, 50.281487726925846, 1.119887798298167, 7], [90.30706847954298, 89.63457298767096, 0.9925920894540812, 1]], ["ctx512", 1, 8, [290.40000200075156, 240.9049745001539, 0.8289816567745597, 8], [30.631042361646692, 34.73471073310565, 1.106303199143267, 8], [64.22617618569593, 68.10432335830484, 0.9890470306287206, 3]], ["prefill", 1, 8, [1158.5863749987766, 1111.4763690002292, 0.9579679092351518, 8], [12.056827704245645, 12.500836960335931, 1.03764045447697, 8], [89.12148519655878, 89.25689737954909, 1.0015842131266655, 5]], ["prose", 1, 8, [149.67780749975645, 119.71004050064948, 0.798937965659632, 8], [64.05966187804988, 64.98615478024283, 1.0038973023226936, 4], [67.06225917929143, 67.36795282722926, 0.9931137424243381, 4]], ["prose", 2, 8, [189.50502200004848, 143.11421399997926, 0.7539156396890931, 8], [101.5213046554017, 107.63660231458122, 1.0592401055993153, 8], [108.91451424610665, 113.63644081024513, 1.0423944707050568, 8]], ["prose", 4, 8, [222.28540550077014, 165.46738899887714, 0.7458627576951757, 8], [158.3114749512674, 168.72017584784538, 1.0719827139783369, 7], [168.60588966268858, 177.0533227088228, 1.0568405050386591, 7]], ["prose", 8, 8, [248.07202349984436, 194.43985450016044, 0.7840789292384193, 8], [220.7574128579233, 253.22883491585424, 1.1561606769201789, 8], [231.35269877198277, 263.92567931721834, 1.1499183973718412, 8]], ["sampled", 1, 8, [149.7330720012542, 119.632238001941, 0.8017318376858362, 8], [62.078426877277906, 64.95863726520757, 1.0432954785161228, 8], [65.48024368530298, 67.83892560847067, 1.0327839214148915, 8]]];
+const rows=document.querySelector("#rows");
+function element(name,cls,text){
+ const el=document.createElement(name);el.className=cls;
+ if(text!=null)el.textContent=text;
+ return el;
+}
+function draw(mode){
+ document.querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",String(+b.dataset.mode===mode)));
+ const latency=mode===0;
+ const labels=latency?[["prose",1,"Chat"],["ctx128",1,"128"],["ctx512",1,"512"],["ctx1024",1,"1,024"],["prefill",1,"4,096"]]:
+  [1,2,4,8].map(n=>["prose",n,n===1?"1 stream":n+" streams"]);
+ const entries=labels.flatMap(([k,n,label])=>{
+   const r=data.find(x=>x[0]===k && x[1]===n);
+   return r?[[label,r[2],...r[3+mode]]]:[];
+ });
+ const max=Math.max(...entries.flatMap(r=>r.slice(2,4)));
+ rows.replaceChildren();
+ document.querySelector("#units").textContent=latency?"Prompt tokens · median ms · lower is faster":"Median tokens/s · higher is faster";
+ for(const [label,N,mia,blood,ratio,wins] of entries){
+  const row=element("div","row");
+  const tag=element("div","label",label);
+  tag.append(element("small","",latency?(label==="Chat"?"45–46 tokens":"tokens"):(label==="1 stream"?"192 each":"128 each")));
+  row.append(tag);
+  const pair=element("div","pair");
+  for(const [v,c,name] of [[mia,"a","Mia"],[blood,"b","Mia + Blood"]]){
+   const item=element("div","item"), bar=element("div","bar "+c);
+   bar.style.width=(v/max*100)+"%";
+   const text=element("div","value",v.toFixed(1));
+   item.setAttribute("aria-label",name+" "+v.toFixed(2));
+   item.append(bar,text);pair.append(item);
+  }
+  row.append(pair);
+  const change=100*(ratio-1);
+  const delta=element("div","delta",(change<0?"−":"+")+Math.abs(change).toFixed(1)+"%");
+  delta.append(element("small","",wins+"/"+N+" wins"));row.append(delta);rows.append(row);
+ }
+ document.querySelector("#note").textContent="NemoChonk 95B · GB10 · greedy · MTP 3 · no cached tokens. "+
+ (latency?"One stream. Chat uses the short prose prompt.":(mode===1?"Aggregate prose throughput includes prompt processing.":"Aggregate prose throughput after the first token."))+
+ " Changes use matched trials, so they can differ from ratios of the two medians.";
+}
+document.querySelectorAll("button").forEach(b=>b.onclick=()=>draw(+b.dataset.mode));
+draw(1);
+</script>
+</body></html>

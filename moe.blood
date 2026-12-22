@@ -1,0 +1,64 @@
+namespace nemochonk
+
+// Blood/PTX reimplementation of selected operations in MiaAI-Lab's NemoChonk
+// CUDA engine (Apache-2.0). See CREDITS.md for the corresponding sources.
+
+// Preserve the BF16 storage boundary between the routed accumulator and
+// RMSNorm. Each 192-thread block writes one complete 768-element row.
+priv fn round_latent() -> str {
+    """
+
+.visible .entry bf_round_latent(.param .u64 src, .param .u64 dst)
+.reqntid 192, 1, 1 {
+    .reg .b64 %src, %dst, %off;
+    .reg .u32 %row, %tid0, %i;
+    .reg .b32 %lo, %hi;
+    .reg .f32 %x<4>;
+    ld.param.u64 %src, [src];
+    ld.param.u64 %dst, [dst];
+    mov.u32 %row, %ctaid.x;
+    mov.u32 %tid0, %tid.x;
+    mad.lo.u32 %i, %row, 192, %tid0;
+    mul.wide.u32 %off, %i, 16;
+    add.u64 %src, %src, %off;
+    ld.global.v4.f32 {%x0,%x1,%x2,%x3}, [%src];
+    mul.wide.u32 %off, %i, 8;
+    add.u64 %dst, %dst, %off;
+    cvt.rn.bf16x2.f32 %lo, %x1, %x0;
+    cvt.rn.bf16x2.f32 %hi, %x3, %x2;
+    st.global.v2.b32 [%dst], {%lo,%hi};
+    ret;
+}
+"""
+}
+
+// The queue is owned by the caller. No intermediate data leaves the GPU.
+// Slots in p are the caller's device pointers in the order documented in
+// integration/adapter.cpp. Resolve all functions before graph capture.
+priv fn latent(h: [u64], p: [u64], rows: u32, stream: u64) needs { cuda.Driver } fails { cuda.Error } {
+    let group: Vec<u64> = [p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8],p[9],rows.to_u64()]
+    let expand: Vec<u64> = [p[10],p[2],p[3],p[4],p[5],p[6],p[11],p[12],p[13],p[14]]
+    let project: Vec<u64> = [p[13],p[14],p[2],p[3],p[4],p[5],p[6],p[7],p[15],p[8]]
+    let round: Vec<u64> = [p[8],p[16]]
+    cuda.dispatch(h[12], 1, 256, group, stream)?
+    cuda.dispatch(h[13], rows * 5120, 256, expand, stream)?
+    cuda.dispatch(h[15], rows * 120, 128, project, stream)?
+    cuda.dispatch(h[16], rows, 192, round, stream)?
+}
+
+@export("bf_moe")
+pub fn bf_moe(h: [u64], p: [u64], rows: u32, stream: u64) -> i32 {
+    if h.len() < 17 || p.len() != 17 || rows < 2 || rows > 32 { return -1 }
+    for i in 0..17 {
+        if i != 9 && p[i] == 0 { return -1 }
+    }
+    provide { cuda.Driver } {
+        latent(h, p, rows, stream) catch { cuda.Error { code, .. } => return code }
+    }
+    0
+}
+
+test "expert path refuses incomplete bindings before CUDA submission" {
+    let none: Vec<u64> = []
+    assert bf_moe(none, none, 3, 0) == -1
+}

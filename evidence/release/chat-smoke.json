@@ -1,0 +1,14 @@
+{
+  "status": "ok",
+  "device": "NVIDIA GB10",
+  "slots": 8,
+  "context": 524288,
+  "vision": true,
+  "endpoint": "Mac loopback tunnel to stock service",
+  "request": "23 plus 19",
+  "answer": "42",
+  "expected": "42",
+  "finish_reason": "stop",
+  "active": 0,
+  "pending": 0
+}

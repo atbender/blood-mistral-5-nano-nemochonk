@@ -1,0 +1,21 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "cuda"
+      url: "https://github.com/atbender/blood-kernels.git"
+      version: "0.1.0"
+      commit: "5d06b63ca3d30301f1065b1214afce36383450df"
+      hash: "blake3:5773390cb64326f0456d836d6f76fa24d33bbd419a5c7649840bb058653c592f"
+      path: "cuda"
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "ptx"
+      url: "https://github.com/atbender/blood-kernels.git"
+      version: "0.1.0"
+      commit: "5d06b63ca3d30301f1065b1214afce36383450df"
+      hash: "blake3:f0203039d670733f980c1c5816270c7bc4b4694e409b73c1deb9a5d67251238e"
+      path: "ptx"
+    }
+  ]
+}

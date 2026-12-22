@@ -1,0 +1,17 @@
+Package {
+    name: "nemochonk"
+    version: "0.1.0"
+    entry: "nemochonk.main"
+    deps: [
+        Dep {
+            name: "ptx"
+            source: .Git { url: "https://github.com/atbender/blood-kernels.git", rev: "5d06b63ca3d30301f1065b1214afce36383450df", path: "ptx" }
+        }
+        Dep {
+            name: "cuda"
+            source: .Git { url: "https://github.com/atbender/blood-kernels.git", rev: "5d06b63ca3d30301f1065b1214afce36383450df", path: "cuda" }
+            allow_ffi: true
+        }
+    ]
+    ffi: Ffi { symbols: ["bf_open", "bf_launch", "bf_moe"] }
+}

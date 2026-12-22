@@ -1,0 +1,44 @@
+namespace nemochonk
+
+priv fn smoke(experts: bool) needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, std.sys.IoError } {
+    let ctx = cuda.open(0)?
+    defer { let _ = cuda.close(move ctx) }
+    if experts { return expert_example()? }
+    let module = cuda.load(activation())?
+    defer { let _ = cuda.Driver.unload(module) }
+    let kernel = cuda.lookup(module, "bf_relu")?
+    let input: Vec<u16> = [0xbf80, 0, 0x3f80, 0x7f80]
+    let out: Vec<u16> = [1, 1, 1, 1]
+    let buffer = cuda.alloc(input.len()*2)?
+    defer { let _ = cuda.free(move buffer) }
+    let ptr = buffer.address
+    cuda.check(cuda.Driver.upload(ptr, input, input.len() * 2), "upload")?
+    let words: Vec<u64> = [ptr, ptr, input.len()]
+    cuda.dispatch(kernel, 1, 256, words, 0)?
+    cuda.check(cuda.Driver.sync(), "sync")?
+    cuda.check(cuda.Driver.download(mut out, ptr, 8), "download")?
+    std.sys.Stdio.write_out("BF16 output ${out[0]} ${out[1]} ${out[2]} ${out[3]}\n")?
+    if out[0] != 0 || out[1] != 0 || out[2] != 0x3f7f || out[3] != 0x4380 {
+        fail cuda.Error { call: "smoke parity", code: -1 }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "emit" {
+        std.sys.Stdio.write_out(program()) catch { std.sys.IoError { .. } => return 2 }
+        return 0
+    }
+    provide { cuda.Driver } {
+        try {
+            smoke(args.len() == 1 && args[0] == "experts")?
+            0
+        } catch {
+            cuda.Error { call, code } => {
+                std.sys.Stdio.eprintln("$call failed ($code)")
+                1
+            },
+            std.sys.IoError { .. } => 2,
+        }
+    }
+}

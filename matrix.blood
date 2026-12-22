@@ -1,0 +1,117 @@
+namespace nemochonk
+
+// Blood/PTX reimplementation of selected operations in MiaAI-Lab's NemoChonk
+// CUDA engine (Apache-2.0). See CREDITS.md for the corresponding sources.
+
+// Each lane handles one 32-weight E4M3 group, with a single shared
+// exponent. Keep the exact order of the FP32 FMAs and the warp sum.
+// The whole warp produces one output column for up to four tokens.
+priv fn gemv(rows: u64, logits: bool) -> str {
+    let kind = if logits { "f32" } else { "bf16" }
+    let s = "\n.visible .entry bf_mx_${kind}_$rows(\n"
+    s.push("""
+    .param .u64 px, .param .u64 pw, .param .u64 ps, .param .u64 py,
+    .param .u32 pn, .param .u32 pk
+) {
+    .reg .b64 %x, %w, %sc, %y, %xx, %off, %pitch;
+    .reg .b32 %r<12>, %vw<8>, %vx<4>, %packed;
+    .reg .b16 %sw<2>, %h<2>, %b<2>;
+    .reg .f32 %a<4>, %dot<4>, %xf, %wf<8>, %scale, %tmp;
+    .reg .pred %p;
+    ld.param.u64 %x, [px];
+    ld.param.u64 %w, [pw];
+    ld.param.u64 %sc, [ps];
+    ld.param.u64 %y, [py];
+    ld.param.u32 %r0, [pn];
+    ld.param.u32 %r1, [pk];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    shr.u32 %r6, %r5, 5;
+    setp.ge.u32 %p, %r6, %r0;
+    @%p ret;
+    and.b32 %r7, %r4, 31;
+    shr.u32 %r8, %r1, 5;
+    mad.lo.u32 %r9, %r6, %r8, %r7;
+    mul.wide.u32 %off, %r9, 32;
+    add.u64 %w, %w, %off;
+    cvt.u64.u32 %off, %r9;
+    add.u64 %sc, %sc, %off;
+    mul.wide.u32 %off, %r7, 64;
+    add.u64 %x, %x, %off;
+    mul.wide.u32 %pitch, %r1, 2;
+""")
+    s.push("\n")
+    for i in 0..rows { s.push("    mov.f32 %a$i, 0f00000000;\n") }
+    s.push("""
+BLOCK:
+    setp.ge.u32 %p, %r7, %r8;
+    @%p bra SUM;
+    ld.global.cs.u8 %r10, [%sc];
+    shl.b32 %scale, %r10, 23;
+    ld.global.cs.v4.u32 {%vw0,%vw1,%vw2,%vw3}, [%w];
+    ld.global.cs.v4.u32 {%vw4,%vw5,%vw6,%vw7}, [%w+16];
+""")
+    s.push("\n")
+    for i in 0..rows { s.push("    mov.f32 %dot$i, 0f00000000;\n") }
+    for tile in 0..4 {
+        // Expand eight weights at a time, reusing the decoded values for all tokens.
+        for j in 0..2 {
+            s.push("    mov.b32 {%sw0,%sw1}, %vw${tile*2+j};\n")
+            for k in 0..2 {
+                let index = 4*j + 2*k
+                s.push("    cvt.rn.f16x2.e4m3x2 %packed, %sw$k;\n")
+                s.push("    mov.b32 {%h0,%h1}, %packed;\n")
+                s.push("    cvt.f32.f16 %wf$index, %h0;\n")
+                s.push("    cvt.f32.f16 %wf${index+1}, %h1;\n")
+            }
+        }
+        s.push("    mov.u64 %xx, %x;\n")
+        for i in 0..rows {
+            if i > 0 { s.push("    add.u64 %xx, %xx, %pitch;\n") }
+            ptx.load4(mut s, "ld.global.ca.v4.u32", "vx", 0, "%xx", tile*16)
+            for j in 0..4 {
+                s.push("    mov.b32 {%b0,%b1}, %vx$j;\n")
+                for k in 0..2 {
+                    s.push("    cvt.f32.bf16 %xf, %b$k;\n")
+                    s.push("    fma.rn.ftz.f32 %dot$i, %wf${2*j+k}, %xf, %dot$i;\n")
+                }
+            }
+        }
+    }
+    for i in 0..rows { s.push("    fma.rn.ftz.f32 %a$i, %dot$i, %scale, %a$i;\n") }
+    s.push("""
+    add.u64 %w, %w, 1024;
+    add.u64 %sc, %sc, 32;
+    add.u64 %x, %x, 2048;
+    add.u32 %r7, %r7, 32;
+    bra BLOCK;
+SUM:
+""")
+    s.push("\n")
+    for i in 0..rows { ptx.warp_sum(mut s, "%a$i", "%tmp", true) }
+    let bytes: u64 = if logits { 4 } else { 2 }
+    s.push("    and.b32 %r4, %r4, 31;\n    setp.ne.u32 %p, %r4, 0;\n    @%p ret;\n")
+    s.push("    mul.wide.u32 %off, %r6, $bytes;\n    add.u64 %y, %y, %off;\n")
+    s.push("    mul.wide.u32 %pitch, %r0, $bytes;\n")
+    for i in 0..rows {
+        if i > 0 { s.push("    add.u64 %y, %y, %pitch;\n") }
+        if logits {
+            s.push("    st.global.f32 [%y], %a$i;\n")
+        } else {
+            s.push("    cvt.rn.bf16.f32 %h0, %a$i;\n    st.global.b16 [%y], %h0;\n")
+        }
+    }
+    s.push("    ret;\n}\n")
+    s
+}
+
+test "specialize MXFP8 matrix outputs" {
+    let single = gemv(1, false)
+    assert single.contains("bf_mx_bf16_1(")
+    assert single.contains("st.global.b16")
+    assert !single.contains("%dot1,")
+    let four = gemv(4, true)
+    assert four.contains("st.global.f32 [%y], %a3")
+}

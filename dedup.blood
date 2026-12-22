@@ -1,0 +1,150 @@
+namespace nemochonk
+
+// Blood/PTX reimplementation of selected operations in MiaAI-Lab's NemoChonk
+// CUDA engine (Apache-2.0). See CREDITS.md for the corresponding sources.
+
+// Each of 256 threads owns two adjacent bins. Carry two prefix sums in
+// one register: slot count in the low half, unique experts in the high
+// half. The largest request has 32*10 slots, so there is no carry.
+priv fn deduplicate() -> str {
+    let s = """
+
+.visible .entry bf_dedup(
+    .param .u64 ids, .param .u64 weights, .param .u64 unique,
+    .param .u64 grouped, .param .u64 offsets, .param .u64 counts,
+    .param .u64 tokens, .param .u64 factors, .param .u64 accum,
+    .param .u64 telemetry, .param .u32 rows
+) .reqntid 256, 1, 1 {
+    .shared .align 8 .b8 bins[2048];
+    .shared .align 4 .b8 sums[32];
+    .reg .b64 %id, %wt, %nu, %groups, %offset, %count, %tok, %factor, %out, %counter, %dp, %doff;
+    .reg .b32 %t, %lane, %warp, %x, %y, %z, %base, %prefix, %temp, %i, %e, %val, %bins, %sums;
+    .reg .b32 %n<2>, %inc<2>, %num, %off, %r, %slots, %slot, %accsz, %zero;
+    .reg .pred %p, %q;
+    ld.param.u64 %id, [ids];
+    ld.param.u64 %wt, [weights];
+    ld.param.u64 %nu, [unique];
+    ld.param.u64 %groups, [grouped];
+    ld.param.u64 %offset, [offsets];
+    ld.param.u64 %count, [counts];
+    ld.param.u64 %tok, [tokens];
+    ld.param.u64 %factor, [factors];
+    ld.param.u64 %out, [accum];
+    ld.param.u64 %counter, [telemetry];
+    ld.param.u32 %r, [rows];
+    mov.u32 %t, %tid.x;
+    and.b32 %lane, %t, 31;
+    shr.u32 %warp, %t, 5;
+    mov.u32 %zero, 0;
+    mov.u32 %bins, bins;
+    mov.u32 %sums, sums;
+    mul.lo.u32 %slots, %r, 10;
+    mad.lo.u32 %base, %t, 8, %bins;
+    st.shared.v2.u32 [%base], {%zero,%zero};
+    mul.lo.u32 %accsz, %r, 192;
+    mov.u32 %i, %t;
+CLEAR:
+    setp.ge.u32 %p, %i, %accsz;
+    @%p bra HIST;
+    mul.wide.u32 %doff, %i, 16;
+    add.u64 %dp, %out, %doff;
+    st.global.v4.u32 [%dp], {%zero,%zero,%zero,%zero};
+    add.u32 %i, %i, 256;
+    bra CLEAR;
+HIST:
+    bar.sync 0;
+    mov.u32 %i, %t;
+HIST_LOOP:
+    setp.ge.u32 %p, %i, %slots;
+    @%p bra SCAN;
+    mul.wide.u32 %doff, %i, 4;
+    add.u64 %dp, %id, %doff;
+    ld.global.u32 %e, [%dp];
+    setp.lt.u32 %p, %e, 512;
+    mad.lo.u32 %x, %e, 4, %bins;
+    @%p atom.shared.add.u32 %temp, [%x], 1;
+    add.u32 %i, %i, 256;
+    bra HIST_LOOP;
+SCAN:
+    bar.sync 0;
+    ld.shared.v2.u32 {%n0,%n1}, [%base];
+    setp.ne.u32 %p, %n0, 0;
+    selp.u32 %inc0, 65536, 0, %p;
+    add.u32 %inc0, %inc0, %n0;
+    setp.ne.u32 %q, %n1, 0;
+    selp.u32 %inc1, 65536, 0, %q;
+    add.u32 %inc1, %inc1, %n1;
+    add.u32 %prefix, %inc0, %inc1;
+"""
+    for step in [1u64, 2, 4, 8, 16] {
+        s.push("\n    shfl.sync.up.b32 %temp|%p, %prefix, $step, 0, 0xffffffff;\n")
+        s.push("    @%p add.u32 %prefix, %prefix, %temp;\n")
+    }
+    s.push("""
+    setp.eq.u32 %p, %lane, 31;
+    mad.lo.u32 %x, %warp, 4, %sums;
+    @%p st.shared.u32 [%x], %prefix;
+    bar.sync 0;
+    setp.lt.u32 %p, %lane, %warp;
+    mad.lo.u32 %x, %lane, 4, %sums;
+    mov.u32 %y, 0;
+    @%p ld.shared.u32 %y, [%x];
+    redux.sync.add.u32 %z, %y, 0xffffffff;
+    add.u32 %prefix, %prefix, %z;
+    setp.eq.u32 %p, %t, 255;
+    shr.u32 %num, %prefix, 16;
+    @%p st.global.u32 [%nu], %num;
+    setp.ne.u64 %q, %counter, 0;
+    and.pred %p, %p, %q;
+    @%p atom.global.add.u32 %temp, [%counter], %num;
+    sub.u32 %prefix, %prefix, %inc1;
+    sub.u32 %prefix, %prefix, %inc0;
+    shl.b32 %e, %t, 1;
+""")
+    for j in 0..2 {
+        s.push("\n    setp.ne.u32 %p, %n$j, 0;\n")
+        s.push("    and.b32 %off, %prefix, 65535;\n")
+        s.push("    shr.u32 %num, %prefix, 16;\n")
+        s.push("    st.shared.u32 [%base+${4*j}], %off;\n")
+        s.push("    mul.wide.u32 %doff, %num, 4;\n")
+        for name in ["groups","offset","count"] {
+            let value = if name == "groups" { "%e" } else if name == "offset" { "%off" } else { "%n$j" }
+            s.push("    add.u64 %dp, %$name, %doff;\n")
+            s.push("    @%p st.global.u32 [%dp], $value;\n")
+        }
+        s.push("    add.u32 %prefix, %prefix, %inc$j;\n    add.u32 %e, %e, 1;\n")
+    }
+    s.push("""
+    bar.sync 0;
+    mov.u32 %i, %t;
+SCATTER:
+    setp.ge.u32 %p, %i, %slots;
+    @%p ret;
+    mul.wide.u32 %doff, %i, 4;
+    add.u64 %dp, %id, %doff;
+    ld.global.u32 %e, [%dp];
+    add.u64 %dp, %wt, %doff;
+    ld.global.u32 %val, [%dp];
+    setp.ge.u32 %p, %e, 512;
+    @%p bra NEXT;
+    mad.lo.u32 %x, %e, 4, %bins;
+    atom.shared.add.u32 %slot, [%x], 1;
+    mul.wide.u32 %doff, %slot, 4;
+    add.u64 %dp, %tok, %doff;
+    div.u32 %y, %i, 10;
+    st.global.u32 [%dp], %y;
+    add.u64 %dp, %factor, %doff;
+    st.global.u32 [%dp], %val;
+NEXT:
+    add.u32 %i, %i, 256;
+    bra SCATTER;
+}
+""")
+    s
+}
+
+test "dedup packs a scan of 512 bins" {
+    let p = deduplicate()
+    assert p.contains("shfl.sync.up.b32 %temp|%p, %prefix, 16")
+    assert p.contains("redux.sync.add.u32")
+}

@@ -1,0 +1,170 @@
+namespace nemochonk
+
+// Blood/PTX reimplementation of selected operations in MiaAI-Lab's NemoChonk
+// CUDA engine (Apache-2.0). See CREDITS.md for the corresponding sources.
+
+// Fused MXFP4 W1 for the 4096 x 768 routed experts. Each block produces
+// eight consecutive hidden columns. The input rows come from L1, leaving
+// only one CTA barrier for publishing the joint nonzero mask to W2.
+priv fn expert_w1(grouped: bool) -> str {
+    let entry = if grouped { "bf_w1_grouped" } else { "bf_w1" }
+    let s = "\n.visible .entry $entry(\n"
+    s.push("""
+    .param .u64 px, .param .u64 pn, .param .u64 pg, .param .u64 po,
+    .param .u64 pc, .param .u64 pt, .param .u64 pw, .param .u64 ps,
+    .param .u64 py, .param .u64 pm
+) .reqntid 256, 1, 1 {
+    .shared .align 8 .b8 flags[256];
+    .reg .b64 %x, %nu, %g, %o, %c, %t, %w, %sc, %y, %mask, %dp, %d;
+    .reg .b32 %block, %u, %limit, %e, %first, %count, %tid0, %warp, %lane, %col;
+    .reg .b32 %m, %row, %group, %sm, %flag, %i, %j, %k, %ex, %nz, %tok;
+    .reg .b32 %vw<4>, %vx<16>, %hw<16>;
+    .reg .b8 %byte<4>;
+    .reg .b16 %h<2>, %b<2>, %out;
+    .reg .f32 %dot, %xf, %wf, %scale, %tmp;
+    .reg .pred %p, %inactive, %skip;
+    ld.param.u64 %x, [px];
+    ld.param.u64 %nu, [pn];
+    ld.param.u64 %g, [pg];
+    ld.param.u64 %o, [po];
+    ld.param.u64 %c, [pc];
+    ld.param.u64 %t, [pt];
+    ld.param.u64 %w, [pw];
+    ld.param.u64 %sc, [ps];
+    ld.param.u64 %y, [py];
+    ld.param.u64 %mask, [pm];
+    mov.u32 %block, %ctaid.x;
+    shr.u32 %u, %block, 9;
+    and.b32 %block, %block, 511;
+    ld.global.u32 %limit, [%nu];
+    setp.ge.u32 %p, %u, %limit;
+    @%p ret;
+    mul.wide.u32 %d, %u, 4;
+    add.u64 %g, %g, %d;
+    add.u64 %o, %o, %d;
+    add.u64 %c, %c, %d;
+    ld.global.u32 %e, [%g];
+    ld.global.u32 %first, [%o];
+    ld.global.u32 %count, [%c];
+    mov.u32 %tid0, %tid.x;
+    shr.u32 %warp, %tid0, 5;
+    and.b32 %lane, %tid0, 31;
+    mad.lo.u32 %col, %block, 8, %warp;
+    setp.ge.u32 %inactive, %lane, 24;
+    setp.ne.u32 %skip, %lane, 0;
+    mad.lo.u32 %row, %e, 4096, %col;
+    mad.lo.u32 %group, %row, 24, %lane;
+    mul.wide.u32 %d, %group, 16;
+    add.u64 %w, %w, %d;
+    cvt.u64.u32 %d, %group;
+    add.u64 %sc, %sc, %d;
+    mul.wide.u32 %d, %first, 4;
+    add.u64 %t, %t, %d;
+    mad.lo.u32 %i, %first, 4096, %col;
+    mul.wide.u32 %d, %i, 2;
+    add.u64 %y, %y, %d;
+    mul.wide.u32 %d, %lane, 64;
+    add.u64 %x, %x, %d;
+    mov.u32 %sm, flags;
+    add.u32 %flag, %sm, %warp;
+    mov.u32 %m, 0;
+    @%inactive bra TOKEN;
+    ld.global.cs.u8 %ex, [%sc];
+    shl.b32 %scale, %ex, 23;
+    ld.global.cs.v4.u32 {%vw0,%vw1,%vw2,%vw3}, [%w];
+""")
+    for i in 0..4 {
+        s.push("\n    mov.b32 {%byte0,%byte1,%byte2,%byte3}, %vw$i;\n")
+        for j in 0..4 {
+            s.push("    cvt.rn.f16x2.e2m1x2 %hw${4*i+j}, %byte$j;\n")
+        }
+    }
+    s.push("""
+TOKEN:
+    mov.f32 %dot, 0f00000000;
+    @%inactive bra REDUCE;
+""")
+    if grouped {
+        s.push("\n    add.u32 %tok, %first, %m;\n")
+    } else {
+        s.push("\n    ld.global.u32 %tok, [%t];\n")
+    }
+    s.push("""
+    mul.wide.u32 %d, %tok, 1536;
+    add.u64 %dp, %x, %d;
+""")
+    s.push("\n")
+    for i in 0..4 {
+        ptx.load4(mut s, "ld.global.ca.v4.u32", "vx", i*4, "%dp", i*16)
+    }
+    for i in 0..16 {
+        s.push("    mov.b32 {%h0,%h1}, %hw$i;\n")
+        s.push("    mov.b32 {%b0,%b1}, %vx$i;\n")
+        for j in 0..2 {
+            s.push("    cvt.f32.f16 %wf, %h$j;\n")
+            s.push("    cvt.f32.bf16 %xf, %b$j;\n")
+            s.push("    fma.rn.ftz.f32 %dot, %wf, %xf, %dot;\n")
+        }
+    }
+    s.push("    mul.rn.ftz.f32 %dot, %dot, %scale;\nREDUCE:\n")
+    ptx.warp_sum(mut s, "%dot", "%tmp", true)
+    s.push("""
+    @%skip bra ADVANCE;
+    mul.ftz.f32 %dot, %dot, 0f3d800000;
+    tanh.approx.f32 %dot, %dot;
+    mul.ftz.f32 %dot, %dot, 0f41800000;
+    max.ftz.f32 %dot, %dot, 0f00000000;
+    mul.ftz.f32 %dot, %dot, %dot;
+    cvt.rn.bf16.f32 %out, %dot;
+    st.global.b16 [%y], %out;
+""")
+    if !grouped {
+        s.push("\n")
+        s.push("""
+    cvt.u32.u16 %nz, %out;
+    and.b32 %nz, %nz, 32767;
+    setp.ne.u32 %p, %nz, 0;
+    selp.u32 %nz, 1, 0, %p;
+    st.shared.u8 [%flag], %nz;
+""")
+    }
+    s.push("\n")
+    s.push("""
+ADVANCE:
+    add.u64 %t, %t, 4;
+    add.u64 %y, %y, 8192;
+    add.u32 %flag, %flag, 8;
+    add.u32 %m, %m, 1;
+    setp.lt.u32 %p, %m, %count;
+    @%p bra TOKEN;
+""")
+    if !grouped {
+        s.push("\n")
+        s.push("""
+    bar.sync 0;
+    setp.ge.u32 %p, %tid0, %count;
+    @%p ret;
+    mad.lo.u32 %flag, %tid0, 8, %sm;
+    ld.shared.v2.u32 {%i,%j}, [%flag];
+    mul.lo.u32 %i, %i, 0x01020408;
+    mul.lo.u32 %j, %j, 0x01020408;
+    shr.u32 %i, %i, 24;
+    shr.u32 %j, %j, 24;
+    mad.lo.u32 %k, %j, 16, %i;
+    add.u32 %m, %first, %tid0;
+    mad.lo.u32 %i, %m, 512, %block;
+    cvt.u64.u32 %d, %i;
+    add.u64 %mask, %mask, %d;
+    st.global.u8 [%mask], %k;
+""")
+    }
+    s.push("\n    ret;\n}\n")
+    s
+}
+
+test "W1 decodes all 32 weights before processing the token list" {
+    let p = expert_w1(false)
+    assert !expert_w1(true).contains("bar.sync")
+    assert p.contains("cvt.rn.f16x2.e2m1x2 %hw15, %byte3;")
+    assert p.contains("ld.global.ca.v4.u32 {%vx12")
+}

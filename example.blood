@@ -1,0 +1,66 @@
+namespace nemochonk
+
+// A completely independent two-token expert pass. No model checkout or
+// C++ host is required. All addresses below are aligned offsets in one
+// device allocation. Only the ten selected experts have backing storage.
+priv fn expert_example() needs { cuda.Driver, std.sys.Stdio } fails { cuda.Error, std.sys.IoError } {
+    let h: Vec<u64> = []
+    for _ in 0..17 { h.push(0) }
+    prepare(mut h)?
+    defer { let _ = cuda.Driver.unload(h[0]) }
+    let base: u64 = 0
+    let mib: u64 = 1048576
+    cuda.check(cuda.Driver.alloc(mut base, 36*mib), "example buffers")?
+    defer { let _ = cuda.Driver.release_mem(base) }
+    cuda.check(cuda.Driver.fill(base, 0, mib), "clear")?
+    let ids = base + 8192
+    let weights = base + 8448
+    let route: Vec<u64> = [base,base+4096,ids,weights,2,0x3f800000]
+    cuda.dispatch(h[1], 2, 32, route, 0)?
+    let chosen: Vec<u16> = []
+    for _ in 0..40 { chosen.push(0xffff) }
+    cuda.check(cuda.Driver.download(mut chosen, ids, 80), "router ids")?
+    for i in 0..20 {
+        if chosen[i*2].to_u64() != i%10 || chosen[i*2+1] != 0 {
+            fail cuda.Error { call: "unexpected expert id", code: -1 }
+        }
+    }
+
+    // One nonzero feature per token, +1 then -1. W1 is all +1, so the
+    // nonlinearity clears the second row entirely. W2 bytes 0x7f encode
+    // (-6,+6) per pair and exponent 127 (scale 1) at each scale position.
+    let x = base + 24576
+    let w1 = base + mib
+    let scales = base + 16*mib
+    let w2 = base + 18*mib
+    let out = base + 212992
+    let plus: Vec<u16> = [0x3f80]
+    let minus: Vec<u16> = [0xbf80]
+    cuda.check(cuda.Driver.upload(x, plus, 2), "positive token")?
+    cuda.check(cuda.Driver.upload(x+1536, minus, 2), "negative token")?
+    cuda.check(cuda.Driver.fill(w1, 0x22, 10*4096*384), "W1 values")?
+    cuda.check(cuda.Driver.fill(scales, 127, 10*4096*24), "W1 scales")?
+    cuda.check(cuda.Driver.fill(w2, 0x7f, 10*128*3*4352), "W2 stripes")?
+    let tensors: Vec<u64> = [
+        ids,weights,base+8704,base+8960,base+9216,base+9472,base+9728,base+9984,
+        base+16384,0,x,w1,scales,base+32768,base+196608,w2,out
+    ]
+    latent(h, tensors, 2, 0)?
+    let norm = base + 217088
+    let result = base + 221184
+    let ones: Vec<u16> = []
+    let values: Vec<u16> = []
+    for _ in 0..768 { ones.push(0x3f80) }
+    for _ in 0..1536 { values.push(0xffff) }
+    cuda.check(cuda.Driver.upload(norm, ones, 1536), "RMS weights")?
+    let read: Vec<u64> = [out,norm,result,0x3727c5ac]
+    cuda.dispatch(h[7], 2, 128, read, 0)?
+    cuda.check(cuda.Driver.download(mut values, result, 3072), "expert readout")?
+    for i in 0..1536 {
+        let target: u16 = if i >= 768 { 0 } else if i%16 < 8 { 0xbf80 } else { 0x3f80 }
+        if values[i] != target {
+            fail cuda.Error { call: "normalized expert value", code: -1 }
+        }
+    }
+    std.sys.Stdio.write_out("Blood GPU pass verified 20 expert choices and 1536 normalized BF16 values\n")?
+}

@@ -1,0 +1,227 @@
+namespace nemochonk
+
+// Blood/PTX reimplementation of selected operations in MiaAI-Lab's NemoChonk
+// CUDA engine (Apache-2.0). See CREDITS.md for the corresponding sources.
+
+// One block handles one expert, a quarter of K and a 256-column stripe.
+// Compact all live K indices once, in ascending order, then each lane
+// consumes pairs of MXFP4 weights from contiguous bytes. For a shared
+// expert with more than four inputs, process one four-row tile at a time.
+priv fn sparse_w2(unroll: u64) -> str {
+    let s = "\n.visible .entry bf_w2_$unroll(\n"
+    s.push("""
+    .param .u64 pi, .param .u64 pm, .param .u64 pu, .param .u64 pg, .param .u64 po,
+    .param .u64 pc, .param .u64 pt, .param .u64 pf, .param .u64 pw, .param .u64 py
+) .reqntid 128,1,1 {
+    .shared .align 16 .b8 scales[8192];
+    .shared .align 16 .b8 features[8192];
+    .shared .align 16 .b8 offsets[4096];
+    .reg .u64 %x, %mask, %nu, %g, %o, %c, %t, %f, %w, %y, %d, %ptr, %da<8>;
+    .reg .b32 %tid0, %lane, %warp, %lo, %block, %stripe, %sp, %ui, %count, %first, %expert;
+    .reg .b32 %m, %bits, %rank, %a, %b, %limit, %scan, %i, %j, %k, %u, %tok;
+    .reg .b32 %sm, %sx, %so, %sj, %lanes, %packed, %sc<8>, %off<8>, %addr<8>, %code<8>;
+    .reg .b32 %v0x<8>, %v1x<8>, %ei<8>, %ej<8>, %pa, %pb;
+    .reg .b16 %bf<4>, %half<2>, %w16;
+    .reg .b8 %fp4, %unused;
+    .reg .f32 %even<4>, %odd<4>, %fv, %vl, %vh, %sl, %sh, %mult;
+    .reg .pred %skip, %p, %active<4>, %valid<8>;
+    ld.param.u64 %nu, [pu];
+    ld.param.u64 %g, [pg];
+    ld.param.u64 %o, [po];
+    ld.param.u64 %c, [pc];
+    ld.param.u64 %y, [py];
+    mov.u32 %block, %ctaid.x;
+    div.u32 %ui, %block, 12;
+    rem.u32 %a, %block, 12;
+    div.u32 %sp, %a, 3;
+    rem.u32 %stripe, %a, 3;
+    ld.global.u32 %limit, [%nu];
+    setp.ge.u32 %p, %ui, %limit;
+    @%p ret;
+    mul.wide.u32 %d, %ui, 4;
+    add.u64 %g, %g, %d;
+    add.u64 %o, %o, %d;
+    add.u64 %c, %c, %d;
+    ld.global.u32 %expert, [%g];
+    ld.global.u32 %first, [%o];
+    ld.global.u32 %count, [%c];
+    mov.u32 %tid0, %tid.x;
+    and.b32 %lane, %tid0, 31;
+    shr.u32 %warp, %tid0, 5;
+    mov.u32 %lanes, %lanemask_lt;
+TILE:
+    ld.param.u64 %x, [pi];
+    ld.param.u64 %mask, [pm];
+    ld.param.u64 %t, [pt];
+    ld.param.u64 %f, [pf];
+    ld.param.u64 %w, [pw];
+    mov.u32 %sm, scales;
+    mov.u32 %sx, features;
+    mov.u32 %so, offsets;
+    and.b32 %a, %tid0, 7;
+    shr.u32 %b, %tid0, 3;
+    mad.lo.u32 %lo, %b, 16, %a;
+    mad.lo.u32 %a, %first, 4, %sp;
+    mul.wide.u32 %d, %a, 2048;
+    add.u64 %x, %x, %d;
+    mad.lo.u32 %b, %a, 32, %lane;
+    mul.wide.u32 %d, %b, 4;
+    add.u64 %mask, %mask, %d;
+    mov.u32 %bits, 0;
+""")
+    s.push("\n")
+    for j in 0..4 {
+        s.push("    setp.gt.u32 %active$j, %count, $j;\n")
+        s.push("    @%active$j ld.global.ca.u32 %m, [%mask+${j*512}];\n")
+        s.push("    @%active$j or.b32 %bits, %bits, %m;\n")
+        s.push("    mov.f32 %even$j, 0f00000000;\n    mov.f32 %odd$j, 0f00000000;\n")
+    }
+    s.push("""
+    popc.b32 %rank, %bits;
+    mov.u32 %scan, %rank;
+""")
+    for step in [1u64,2,4,8,16] {
+        s.push("\n    shfl.sync.up.b32 %a|%p, %scan, $step, 0, 0xffffffff;\n")
+        s.push("    @%p add.u32 %scan, %scan, %a;\n")
+    }
+    s.push("""
+    shfl.sync.idx.b32 %limit, %scan, 31, 31, 0xffffffff;
+    setp.eq.u32 %p, %limit, 0;
+    @%p bra NEXT_TILE;
+    sub.u32 %scan, %scan, %rank;
+    mad.lo.u32 %a, %expert, 4, %sp;
+    mad.lo.u32 %a, %a, 96, %stripe;
+    mul.wide.u32 %d, %a, 4352;
+    add.u64 %w, %w, %d;
+    shr.u32 %a, %tid0, 4;
+    and.b32 %b, %tid0, 15;
+    shl.b32 %b, %b, 4;
+    mad.lo.u32 %a, %a, 13056, %b;
+    cvt.u64.u32 %d, %a;
+    add.u64 %ptr, %w, %d;
+    mad.lo.u32 %sj, %tid0, 16, %sm;
+""")
+    for j in 0..4 {
+        s.push("\n    cp.async.cg.shared.global [%sj+${j*2048}], [%ptr+${j*8*13056+4096}], 16;\n")
+    }
+    s.push("""
+    cp.async.commit_group;
+    mov.u32 %i, %warp;
+COMPACT:
+    shfl.sync.idx.b32 %m, %bits, %i, 31, 0xffffffff;
+    shfl.sync.idx.b32 %j, %scan, %i, 31, 0xffffffff;
+    shr.u32 %a, %m, %lane;
+    and.b32 %a, %a, 1;
+    setp.eq.u32 %skip, %a, 0;
+    @%skip bra ADVANCE;
+    and.b32 %a, %m, %lanes;
+    popc.b32 %a, %a;
+    add.u32 %j, %j, %a;
+    mad.lo.u32 %k, %i, 32, %lane;
+    mul.wide.u32 %d, %k, 2;
+    add.u64 %ptr, %x, %d;
+""")
+    for j in 0..4 {
+        s.push("\n    mov.u16 %bf$j, 0;\n")
+        s.push("    @%active$j ld.global.ca.u16 %bf$j, [%ptr+${j*8192}];\n")
+    }
+    s.push("""
+    mad.lo.u32 %sj, %j, 4, %so;
+    shl.b32 %a, %lane, 7;
+    mad.lo.u32 %a, %i, 13056, %a;
+    shl.b32 %b, %i, 24;
+    or.b32 %a, %a, %b;
+    st.shared.u32 [%sj], %a;
+    mad.lo.u32 %sj, %j, 8, %sx;
+    st.shared.v4.u16 [%sj], {%bf0,%bf1,%bf2,%bf3};
+ADVANCE:
+    add.u32 %i, %i, 4;
+    setp.lt.u32 %p, %i, 32;
+    @%p bra COMPACT;
+    cp.async.wait_group 0;
+    bar.sync 0;
+    cvt.u64.u32 %d, %tid0;
+    add.u64 %w, %w, %d;
+    add.u32 %sm, %sm, %lo;
+    mov.u32 %i, 0;
+PROCESS:
+    mad.lo.u32 %pa, %i, 4, %so;
+    mad.lo.u32 %pb, %i, 8, %sx;
+""")
+    s.push("\n")
+    for j in 0..unroll {
+        s.push("    add.u32 %k, %i, $j;\n    setp.lt.u32 %valid$j, %k, %limit;\n")
+        s.push("    @%valid$j ld.shared.u32 %off$j, [%pa+${4*j}];\n")
+    }
+    for j in 0..unroll {
+        s.push("    and.b32 %a, %off$j, 0xffffff;\n")
+        s.push("    cvt.u64.u32 %d, %a;\n")
+        s.push("    add.u64 %da$j, %w, %d;\n")
+        s.push("    @%valid$j ld.global.cs.u8 %code$j, [%da$j];\n")
+    }
+    for j in 0..unroll {
+        s.push("    shr.u32 %sc$j, %off$j, 24;\n")
+        s.push("    mad.lo.u32 %addr$j, %sc$j, 256, %sm;\n")
+        s.push("    @%valid$j ld.shared.u8 %ei$j, [%addr$j];\n")
+        s.push("    @%valid$j ld.shared.u8 %ej$j, [%addr$j+8];\n")
+        s.push("    @%valid$j ld.shared.v2.u32 {%v0x$j,%v1x$j}, [%pb+${8*j}];\n")
+    }
+    for j in 0..unroll {
+        s.push("    @!%valid$j bra WRITE;\n")
+        s.push("    cvt.u16.u32 %w16, %code$j;\n")
+        s.push("    mov.b16 {%fp4,%unused}, %w16;\n")
+        s.push("    cvt.rn.f16x2.e2m1x2 %packed, %fp4;\n")
+        s.push("    mov.b32 {%half0,%half1}, %packed;\n")
+        s.push("    shl.b32 %sl, %ei$j, 23;\n    shl.b32 %sh, %ej$j, 23;\n")
+        s.push("    cvt.f32.f16 %vl, %half0;\n    cvt.f32.f16 %vh, %half1;\n")
+        s.push("    mul.ftz.f32 %vl, %vl, %sl;\n    mul.ftz.f32 %vh, %vh, %sh;\n")
+        s.push("    mov.b32 {%bf0,%bf1}, %v0x$j;\n    mov.b32 {%bf2,%bf3}, %v1x$j;\n")
+        for m in 0..4 {
+            s.push("    cvt.f32.bf16 %fv, %bf$m;\n")
+            s.push("    fma.rn.ftz.f32 %even$m, %vl, %fv, %even$m;\n")
+            s.push("    fma.rn.ftz.f32 %odd$m, %vh, %fv, %odd$m;\n")
+        }
+    }
+    s.push("    add.u32 %i, %i, $unroll;\n")
+    s.push("""
+    setp.lt.u32 %p, %i, %limit;
+    @%p bra PROCESS;
+WRITE:
+    mul.wide.u32 %d, %first, 4;
+    add.u64 %t, %t, %d;
+    add.u64 %f, %f, %d;
+    mad.lo.u32 %u, %stripe, 256, %lo;
+""")
+    s.push("\n")
+    for m in 0..4 {
+        s.push("    @!%active$m ret;\n")
+        s.push("    ld.global.u32 %tok, [%t+${m*4}];\n")
+        s.push("    ld.global.f32 %mult, [%f+${m*4}];\n")
+        s.push("    mad.lo.u32 %a, %tok, 768, %u;\n    mul.wide.u32 %d, %a, 4;\n")
+        s.push("    add.u64 %ptr, %y, %d;\n")
+        for j in 0..2 {
+            let name = if j == 0 { "even" } else { "odd" }
+            s.push("    setp.ne.f32 %p, %${name}$m, 0f00000000;\n")
+            s.push("    mul.rn.ftz.f32 %fv, %${name}$m, %mult;\n")
+            s.push("    @%p red.global.add.f32 [%ptr+${j*32}], %fv;\n")
+        }
+    }
+    s.push("""
+NEXT_TILE:
+    setp.le.u32 %p, %count, 4;
+    @%p ret;
+    bar.sync 0;
+    sub.u32 %count, %count, 4;
+    add.u32 %first, %first, 4;
+    bra TILE;
+}
+""")
+    s
+}
+
+test "sparse projection walks aligned stripes in K order" {
+    let p = sparse_w2(8)
+    assert p.contains("shfl.sync.up.b32")
+    assert p.contains("cp.async.cg.shared.global")
+    assert p.contains("red.global.add.f32")
+}

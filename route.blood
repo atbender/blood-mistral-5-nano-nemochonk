@@ -1,0 +1,119 @@
+namespace nemochonk
+
+// Blood/PTX reimplementation of selected operations in MiaAI-Lab's NemoChonk
+// CUDA engine (Apache-2.0). See CREDITS.md for the corresponding sources.
+
+// A warp owns a complete token. Each lane retains 16 candidate keys.
+// Convert finite float scores to ordered unsigned integers, including
+// negative router biases. Keep the original, unbiased scores for weights.
+priv fn router() -> str {
+    let s = """
+.visible .entry bf_route(
+    .param .u64 plogit, .param .u64 pbias, .param .u64 pids,
+    .param .u64 pweights, .param .u32 rows, .param .f32 scale
+) {
+    .reg .b64 %l,%b,%ids,%weights,%off;
+    .reg .u32 %row,%lane,%warp,%t,%n,%key<16>,%id<16>,%max<16>,%idx<16>;
+    .reg .u32 %sign,%best,%pick,%myid,%shared,%base,%addr;
+    .reg .f32 %v<16>,%bias<16>,%score,%mine,%sum,%factor;
+    .reg .pred %p;
+    .shared .align 16 .b8 scores[8192];
+    mov.u32 %t, %tid.x;
+    mov.u32 %row, %ctaid.x;
+    mov.u32 %n, %ntid.x;
+    mad.lo.u32 %row, %row, %n, %t;
+    shr.u32 %row, %row, 5;
+    ld.param.u32 %n, [rows];
+    setp.ge.u32 %p, %row, %n;
+    @%p ret;
+    and.b32 %lane, %t, 31;
+    shr.u32 %warp, %t, 5;
+    mov.u32 %base, scores;
+    mad.lo.u32 %base, %warp, 2048, %base;
+    mad.lo.u32 %shared, %lane, 4, %base;
+    ld.param.u64 %l, [plogit];
+    ld.param.u64 %b, [pbias];
+    mad.lo.u32 %t, %row, 512, %lane;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %l, %l, %off;
+    mul.wide.u32 %off, %lane, 4;
+    add.u64 %b, %b, %off;
+"""
+    s.push("\n")
+    for j in 0..16 {
+        s.push("    ld.global.f32 %v$j, [%l+${128*j}];\n")
+        s.push("    ld.global.f32 %bias$j, [%b+${128*j}];\n")
+    }
+    for j in 0..16 {
+        s.push("    mul.ftz.f32 %v$j, %v$j, 0fbfb8aa3b;\n")
+        s.push("    ex2.approx.ftz.f32 %v$j, %v$j;\n")
+        s.push("    add.ftz.f32 %v$j, %v$j, 0f3f800000;\n")
+        s.push("    rcp.approx.ftz.f32 %v$j, %v$j;\n")
+        s.push("    st.shared.f32 [%shared+${128*j}], %v$j;\n")
+        s.push("    add.ftz.f32 %v$j, %v$j, %bias$j;\n")
+        s.push("    add.ftz.f32 %v$j, %v$j, 0f00000000;\n")
+        s.push("    mov.b32 %key$j, %v$j;\n    shr.s32 %sign, %key$j, 31;\n")
+        s.push("    or.b32 %sign, %sign, 0x80000000;\n")
+        s.push("    xor.b32 %key$j, %key$j, %sign;\n")
+        s.push("    add.u32 %id$j, %lane, ${32*j};\n")
+    }
+    s.push("    bar.warp.sync 0xffffffff;\n    mov.f32 %sum, 0f00000000;\n")
+    s.push("    mov.u32 %myid, 0;\n    mov.f32 %mine, 0f00000000;\n")
+    for k in 0..10 {
+        // Compare a balanced tree. An equal key always selects the
+        // smaller expert ID locally and the second warp reduction resolves
+        // ties across lanes. Zero is below all finite keys.
+        for level in 0..4 {
+            let stride: u64 = 1 << level
+            let src = if level == 0 { "key" } else { "max" }
+            let ids = if level == 0 { "id" } else { "idx" }
+            for pair in 0..(8/stride) {
+                let i = pair * stride * 2
+                let j = i + stride
+                s.push("    setp.ge.u32 %p, %${src}$i, %${src}$j;\n")
+                s.push("    max.u32 %max$i, %${src}$i, %${src}$j;\n")
+                s.push("    selp.u32 %idx$i, %${ids}$i, %${ids}$j, %p;\n")
+            }
+        }
+        s.push("""
+    redux.sync.max.u32 %best, %max0, 0xffffffff;
+    setp.eq.u32 %p, %best, %max0;
+    selp.u32 %pick, %idx0, 0xffffffff, %p;
+    redux.sync.min.u32 %pick, %pick, 0xffffffff;
+    mad.lo.u32 %addr, %pick, 4, %base;
+    ld.shared.f32 %score, [%addr];
+    add.rn.ftz.f32 %sum, %sum, %score;
+""")
+        s.push("\n    setp.eq.u32 %p, %lane, $k;\n")
+        s.push("    selp.u32 %myid, %pick, %myid, %p;\n    selp.f32 %mine, %score, %mine, %p;\n")
+        if k < 9 {
+            for j in 0..16 {
+                s.push("    setp.eq.u32 %p, %id$j, %pick;\n    @%p mov.u32 %key$j, 0;\n")
+            }
+        }
+    }
+    s.push("""
+    setp.ge.u32 %p, %lane, 10;
+    @%p ret;
+    ld.param.f32 %factor, [scale];
+    setp.gt.f32 %p, %sum, 0f00000000;
+    @%p div.approx.ftz.f32 %factor, %factor, %sum;
+    @!%p mov.f32 %factor, 0f00000000;
+    mul.ftz.f32 %mine, %mine, %factor;
+    mad.lo.u32 %t, %row, 10, %lane;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %ids, [pids];
+    ld.param.u64 %weights, [pweights];
+    add.u64 %ids, %ids, %off;
+    add.u64 %weights, %weights, %off;
+    st.global.u32 [%ids], %myid;
+    st.global.f32 [%weights], %mine;
+    ret;
+}
+""")
+    s
+}
+
+test "one warp picks ten experts" {
+    assert router().split("redux.sync.min.u32").len() == 11
+}

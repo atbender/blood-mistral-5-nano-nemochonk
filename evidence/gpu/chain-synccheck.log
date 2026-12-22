@@ -1,0 +1,10 @@
+========= COMPUTE-SANITIZER
+{"module": "build/k_moe_kernels.1.sm_121a.cubin", "sha256": "e1b5900fd737bcef78cd111adc945543bcfe7c77d7a93a1915354e1a5a46e978"}
+{"check": "expert-chain/2", "elements": 2304, "mismatches": 0}
+{"check": "expert-chain/4", "elements": 3840, "mismatches": 0}
+{"check": "expert-chain/5", "elements": 4608, "mismatches": 0}
+{"check": "expert-chain/8", "elements": 6912, "mismatches": 0}
+{"check": "expert-chain/16", "elements": 13056, "mismatches": 0}
+{"check": "expert-chain/17", "elements": 13824, "mismatches": 0}
+{"check": "expert-chain/32", "elements": 25344, "mismatches": 0}
+========= ERROR SUMMARY: 0 errors

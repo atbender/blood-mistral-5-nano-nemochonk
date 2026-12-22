@@ -1,0 +1,14 @@
+blood-recipe-nemochonk
+Copyright 2026 atbender and contributors
+
+Based on the NemoChonk Nano engine and custom CUDA kernels by MiaAI-Lab
+Copyright 2026 MiaAI-Lab
+https://github.com/MiaAI-Lab/NemoChonk-Nano-Mistral-5-Nano-DGX-RTX-Spark
+Apache License, Version 2.0 (see LICENSE)
+
+This project reimplements selected kernel paths as Blood-generated PTX
+and adds host dispatch hooks, tests and benchmark tools. Build scripts
+generate modified copies of upstream files locally. Original engine
+sources, binaries, weights and NVIDIA libraries are not bundled.
+
+See CREDITS.md for the source mapping and third-party acknowledgments.

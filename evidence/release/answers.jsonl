@@ -1,0 +1,4 @@
+{"question": "What is 37 plus 24? Reply with the number alone.", "target": "61", "correct": true, "generated": 23, "final_sha": "d029fa3a95e174a19934857f535eb9427d967218a36ea014b70ad704bc6c8d1c"}
+{"question": "Which country has Tokyo as its capital? Reply with just the country name.", "target": "Japan", "correct": true, "generated": 20, "final_sha": "647294383b2cbc24b18f629498fc7c6f61d3819fb42a2287e93305aaa01b74e7"}
+{"question": "Return the reversed order of these ASCII letters as a single word: abcdef", "target": "fedcba", "correct": true, "generated": 31, "final_sha": "01bceba8ff08f248e11cec15840fd3c406d14c2ed91e00e6a89681d1aab4a9cf"}
+{"question": "What is the number of elements in the Python list [12, None, 50, 12]? Answer with one digit.", "target": "4", "correct": true, "generated": 20, "final_sha": "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a"}

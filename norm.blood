@@ -1,0 +1,169 @@
+namespace nemochonk
+
+// Blood/PTX reimplementation of selected operations in MiaAI-Lab's NemoChonk
+// CUDA engine (Apache-2.0). See CREDITS.md for the corresponding sources.
+
+// Specialize the 3-stream residual update and RMS readout. A CTA owns
+// one 3072-wide row. Retain rounded readouts in registers instead of
+// staging the whole row through shared memory. Preserve every BF16 boundary.
+priv fn gate(mut s: str, reg: str, ptr: str, j: u64, reverse: bool) {
+    let log2e = if reverse { "0f3fb8aa3b" } else { "0fbfb8aa3b" }
+    s.push("    ld.global.b16 %h, [$ptr+${2*j}];\n    cvt.f32.bf16 $reg, %h;\n")
+    s.push("    mul.ftz.f32 $reg, $reg, $log2e;\n    ex2.approx.ftz.f32 $reg, $reg;\n")
+    s.push("    add.ftz.f32 $reg, $reg, 0f3f800000;\n    rcp.approx.ftz.f32 $reg, $reg;\n")
+}
+
+priv fn block_rms(mut s: str, reads: u64, warps: u64, dim: u64) {
+    s.push("    shr.u32 %warp, %thread, 5;\n    and.b32 %lane, %thread, 31;\n")
+    s.push("    mov.u32 %sm, sums;\n    mad.lo.u32 %addr, %warp, 4, %sm;\n")
+    s.push("    setp.eq.u32 %leader, %lane, 0;\n")
+    for i in 0..reads {
+        ptx.warp_sum(mut s, "%ss$i", "%tmp", true)
+        s.push("    @%leader st.shared.f32 [%addr+${32*i}], %ss$i;\n")
+    }
+    // All warps read the same 4 or 8 partial sums. Replicate the second
+    // reduction across warp subgroups to avoid another block barrier.
+    s.push("    bar.sync 0;\n    and.b32 %lane, %thread, ${warps-1};\n")
+    s.push("    mad.lo.u32 %addr, %lane, 4, %sm;\n")
+    s.push("    mov.u32 %col, $dim;\n    cvt.rn.f32.u32 %inv, %col;\n    rcp.approx.ftz.f32 %inv, %inv;\n")
+    for i in 0..reads {
+        s.push("    ld.shared.f32 %ss$i, [%addr+${32*i}];\n")
+        for off in [4u64,2,1] {
+            if off < warps {
+                s.push("    shfl.sync.bfly.b32 %tmp, %ss$i, $off, 31, 0xffffffff;\n")
+                s.push("    add.rn.ftz.f32 %ss$i, %ss$i, %tmp;\n")
+            }
+        }
+        s.push("    fma.rn.ftz.f32 %ss$i, %ss$i, %inv, %eps;\n    rsqrt.approx.ftz.f32 %ss$i, %ss$i;\n")
+    }
+}
+
+priv fn readouts(mut s: str, reads: u64, items: u64, stride: u64) {
+    for j in 0..items {
+        for i in 0..reads {
+            let pos = 2 * j * stride
+            s.push("    ld.global.b16 %h, [%norm$i+$pos];\n    cvt.f32.bf16 %v, %h;\n")
+            s.push("    mul.rn.ftz.f32 %tmp, %x${i*items+j}, %ss$i;\n")
+            s.push("    mul.rn.ftz.f32 %tmp, %tmp, %v;\n    cvt.rn.bf16.f32 %h, %tmp;\n")
+            s.push("    st.global.b16 [%out$i+$pos], %h;\n")
+        }
+    }
+    s.push("    ret;\n}\n")
+}
+
+priv fn norm_regs() -> str {
+    """
+    .reg .u32 %row, %thread, %col, %warp, %lane, %sm, %addr;
+    .reg .b64 %src, %offset, %out<2>, %norm<2>;
+    .reg .f32 %ss<2>, %x<24>, %tmp, %eps, %inv, %v;
+    .reg .b16 %h;
+    .reg .pred %leader;
+    .shared .align 16 .b8 sums[64];
+    mov.u32 %row, %ctaid.x;
+    mov.u32 %thread, %tid.x;
+    ld.param.f32 %eps, [eps];
+    ld.param.u64 %src, [src];
+    mov.f32 %ss0, 0f00000000;
+    mov.f32 %ss1, 0f00000000;
+"""
+}
+
+priv fn wide(extra: bool, reads: u64) -> str {
+    let variant = if extra { "add" } else { "single" }
+    let s = "\n.visible .entry bf_wide_${variant}_$reads(\n"
+    s.push("""
+    .param .u64 src, .param .u64 upd, .param .u64 ext,
+    .param .u64 wl, .param .u64 rl, .param .f32 forget,
+    .param .u64 r0, .param .u64 n0, .param .u64 o0,
+    .param .u64 r1, .param .u64 n1, .param .u64 o1,
+    .param .f32 eps
+) .reqntid 256,1,1 {
+    .reg .b64 %u, %ext, %wl, %rl, %read<2>, %rowoff;
+    .reg .f32 %wr<3>, %ret<3>, %readw<6>, %forget, %uval;
+""")
+    s.push("\n")
+    s.push(norm_regs())
+    s.push("""
+    ld.param.u64 %u, [upd];
+    ld.param.u64 %wl, [wl];
+    ld.param.u64 %rl, [rl];
+    ld.param.f32 %forget, [forget];
+    neg.f32 %forget, %forget;
+    mad.lo.u32 %col, %row, 9216, %thread;
+    mul.wide.u32 %offset, %col, 2;
+    add.u64 %src, %src, %offset;
+    mad.lo.u32 %col, %row, 3072, %thread;
+    mul.wide.u32 %rowoff, %col, 2;
+    add.u64 %u, %u, %rowoff;
+    mul.wide.u32 %offset, %thread, 2;
+""")
+    s.push("\n")
+    if extra { s.push("    ld.param.u64 %ext, [ext];\n    add.u64 %ext, %ext, %rowoff;\n") }
+    for i in 0..reads {
+        s.push("    ld.param.u64 %read$i, [r$i];\n")
+        s.push("    ld.param.u64 %norm$i, [n$i];\n    add.u64 %norm$i, %norm$i, %offset;\n")
+        s.push("    ld.param.u64 %out$i, [o$i];\n    add.u64 %out$i, %out$i, %rowoff;\n")
+    }
+    // Uniform loads broadcast within each warp.
+    for k in 0..3 {
+        gate(mut s, "%wr$k", "%wl", k, false)
+        gate(mut s, "%ret$k", "%rl", k, true)
+        s.push("    add.ftz.f32 %wr$k, %wr$k, %wr$k;\n")
+        s.push("    fma.rn.ftz.f32 %ret$k, %forget, %ret$k, 0f3f800000;\n")
+        for i in 0..reads {
+            let w = "%readw${i*3+k}"
+            gate(mut s, w, "%read$i", k, false)
+            s.push("    cvt.rn.bf16.f32 %h, $w;\n    cvt.f32.bf16 $w, %h;\n")
+        }
+    }
+    for j in 0..12 {
+        s.push("    ld.global.b16 %h, [%u+${512*j}];\n    cvt.f32.bf16 %uval, %h;\n")
+        if extra {
+            s.push("    ld.global.b16 %h, [%ext+${512*j}];\n    cvt.f32.bf16 %v, %h;\n")
+            s.push("    add.rn.ftz.f32 %uval, %uval, %v;\n")
+        }
+        for i in 0..reads { s.push("    mov.f32 %x${12*i+j}, 0f00000000;\n") }
+        for k in 0..3 {
+            let pos = 6144*k + 512*j
+            s.push("    ld.global.b16 %h, [%src+$pos];\n    cvt.f32.bf16 %v, %h;\n")
+            s.push("    mul.rn.ftz.f32 %v, %v, %ret$k;\n")
+            s.push("    fma.rn.ftz.f32 %v, %uval, %wr$k, %v;\n")
+            s.push("    cvt.rn.bf16.f32 %h, %v;\n    st.global.b16 [%src+$pos], %h;\n    cvt.f32.bf16 %v, %h;\n")
+            for i in 0..reads {
+                let x = "%x${12*i+j}"
+                s.push("    fma.rn.ftz.f32 $x, %readw${3*i+k}, %v, $x;\n")
+            }
+        }
+        for i in 0..reads {
+            let x = "%x${12*i+j}"
+            s.push("    cvt.rn.bf16.f32 %h, $x;\n    cvt.f32.bf16 $x, %h;\n")
+            s.push("    fma.rn.ftz.f32 %ss$i, $x, $x, %ss$i;\n")
+        }
+    }
+    block_rms(mut s, reads, 8, 3072)
+    readouts(mut s, reads, 12, 256)
+    s
+}
+
+priv fn rms(dim: u64) -> str {
+    let threads: u64 = if dim == 768 { 128 } else { 256 }
+    let s = "\n.visible .entry bf_rms_$dim(.param .u64 src, .param .u64 weight, .param .u64 output, .param .f32 eps) .reqntid $threads,1,1 {\n"
+    s.push(norm_regs())
+    s.push("\n    mad.lo.u32 %col, %row, $dim, %thread;\n    mul.wide.u32 %offset, %col, 2;\n")
+    s.push("    ld.param.u64 %out0, [output];\n    add.u64 %out0, %out0, %offset;\n")
+    s.push("    add.u64 %src, %src, %offset;\n    mul.wide.u32 %offset, %thread, 2;\n")
+    s.push("    ld.param.u64 %norm0, [weight];\n    add.u64 %norm0, %norm0, %offset;\n")
+    for i in 0..(dim/threads) {
+        s.push("    ld.global.b16 %h, [%src+${2*i*threads}];\n    cvt.f32.bf16 %x$i, %h;\n")
+        s.push("    fma.rn.ftz.f32 %ss0, %x$i, %x$i, %ss0;\n")
+    }
+    block_rms(mut s, 1, threads/32, dim)
+    readouts(mut s, 1, dim/threads, threads)
+    s
+}
+
+test "residual uses one CTA barrier for both readouts" {
+    let s = wide(true, 2)
+    assert s.split("bar.sync").len() == 2
+    assert s.contains("%out1+5632")
+}

@@ -1,0 +1,10 @@
+.local/
+.blood/
+build/
+__pycache__/
+*.pyc
+*.o
+*.so
+*.cubin
+/nemochonk
+/results/
